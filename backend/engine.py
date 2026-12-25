@@ -77,11 +77,13 @@ def sha(path):
         return hashlib.file_digest(f, "sha256").hexdigest()
 
 
-def identity(source, model, source_range=None):
+def identity(source, model, source_range=None, device="auto"):
     p = Path(source).resolve()
     st = p.stat()
     h = hashlib.sha256()
     h.update(json.dumps([str(p), st.st_size, st.st_mtime_ns, model, VERSION]).encode())
+    if device == "zluda":
+        h.update(b"zluda-fp32-v1")
     if source_range is not None:
         h.update(json.dumps(source_range, sort_keys=True).encode())
     with p.open("rb") as f:
@@ -396,7 +398,33 @@ def prepare(source, folder, ffmpeg, row, source_range=None, hardware=True):
     )
 
 
-def load_model(model_path, device):
+def zluda_device(torch):
+    if torch.cuda.is_available():
+        name = torch.cuda.get_device_name(0)
+        if name.endswith("[ZLUDA]"):
+            return name
+    raise RuntimeError(
+        "ZLUDA could not initialize the AMD GPU. Check the driver and HIP_PATH, or select CPU."
+    )
+
+
+def verify_zluda(torch, model):
+    generator = torch.Generator().manual_seed(0)
+    inputs = [
+        torch.randint(0, 256, (1, 96, 160, 384, 3), dtype=torch.uint8, generator=generator),
+        torch.randn(1, 96, 64, generator=generator) * 4 - 12,
+        torch.ones(1),
+        torch.full((1,), 60.0),
+    ]
+    expected = model(*inputs)
+    model.to("cuda")
+    actual = model(*[x.to("cuda") for x in inputs])
+    for key in ("tokens", "categories"):
+        if not torch.allclose(actual[key].cpu(), expected[key], rtol=0, atol=0.05):
+            raise RuntimeError("ZLUDA returned wrong model predictions. Select CPU and retry.")
+
+
+def load_model(model_path):
     import torch
     from network import Spotter
 
@@ -406,7 +434,7 @@ def load_model(model_path, device):
     with torch.device("meta"):
         model = Spotter(pretrained=False)
     model.load_state_dict(ck["model"], assign=True)
-    return model.eval().fuse().to(device), ck["threshold"], ck["config"]["categories"]
+    return model.eval().fuse(), ck["threshold"], ck["config"]["categories"]
 
 
 def infer(media, model_path, device_pref, batch, emit):
@@ -416,7 +444,8 @@ def infer(media, model_path, device_pref, batch, emit):
     row = media["row"]
     offset = media["offset"]
     expected = media["limit"] - offset
-    device = None
+    zluda = device_pref == "zluda"
+    label = None
     analyzed = 0
     last = 0
     pending = collections.deque()
@@ -430,7 +459,7 @@ def infer(media, model_path, device_pref, batch, emit):
         done = min(1, analyzed / expected)
         emit(
             "progress",
-            stage="Analyzing on " + device.upper() if analyzed else "Preparing video",
+            stage="Analyzing on " + label if analyzed else "Preparing video",
             fraction=0.98 * done,
             frames=min(analyzed, expected),
             total_frames=expected,
@@ -442,6 +471,8 @@ def infer(media, model_path, device_pref, batch, emit):
         start, tokens, categories = pending.popleft()
         logits[start] = tokens.cpu().numpy().astype(np.float16)
         cats[start] = categories.cpu().numpy().astype(np.float16)
+        if zluda and not (np.isfinite(logits[start]).all() and np.isfinite(cats[start]).all()):
+            raise RuntimeError("ZLUDA returned invalid model predictions. Select CPU and retry.")
 
     stop = threading.Event()
     pool = ThreadPoolExecutor(1)
@@ -455,24 +486,24 @@ def infer(media, model_path, device_pref, batch, emit):
 
             cores = os.cpu_count() or 2
             torch.set_num_threads(max(min(6, cores), cores // 2))
-            device = (
-                "cuda"
-                if device_pref == "auto" and torch.cuda.is_available()
-                else ("cpu" if device_pref == "auto" else device_pref)
-            )
+            device = device_pref
+            if device_pref == "auto":
+                device = "cuda" if torch.cuda.is_available() else "cpu"
+            elif zluda:
+                zluda_device(torch)
+                torch.backends.cudnn.enabled = False
+                device = "cuda"
             if device not in ["cuda", "cpu"]:
-                raise ValueError("Choose Auto, NVIDIA GPU or CPU")
+                raise ValueError("Choose Auto, NVIDIA GPU, AMD GPU or CPU.")
             if device == "cuda" and not torch.cuda.is_available():
                 raise ValueError(
                     "CUDA is unavailable. Choose Auto or CPU; check your NVIDIA driver for GPU acceleration."
                 )
-            dtype = (
-                torch.bfloat16
-                if device == "cuda" and torch.cuda.is_bf16_supported()
-                else torch.float16
-            )
+            native = device == "cuda" and not zluda
+            label = "AMD GPU (ZLUDA)" if zluda else device.upper()
+            dtype = torch.bfloat16 if native and torch.cuda.is_bf16_supported() else torch.float16
             torch.backends.cudnn.benchmark = False
-            model, threshold, categories = load_model(model_path, device)
+            model, threshold, categories = load_model(model_path)
             chunk = windows if device == "cuda" else min(windows, 2)
 
             def unfold(data, first, count):
@@ -481,8 +512,11 @@ def infer(media, model_path, device_pref, batch, emit):
 
             with (
                 torch.inference_mode(),
-                torch.autocast("cuda", dtype=dtype, enabled=device == "cuda"),
+                torch.autocast("cuda", dtype=dtype, enabled=native),
             ):
+                if zluda:
+                    verify_zluda(torch, model)
+                model.to(device)
                 for b in batches:
                     j = 0
                     while j < b["count"]:
@@ -549,7 +583,7 @@ def infer(media, model_path, device_pref, batch, emit):
         row,
         events=events,
         threshold=threshold,
-        device=device,
+        device="zluda" if zluda else device,
         inference_seconds=time.monotonic() - started,
         model_sha256=MODEL_SHA,
     )

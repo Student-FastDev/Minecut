@@ -13,7 +13,7 @@ class Shift(nn.Module):
         self.net = conv
 
     def forward(self, x):
-        return self.net(torch.cat((self.gs(x[:, : self.fold]), x[:, self.fold :]), dim=1))
+        return self.net(self.gs(x))
 
 class Spotter(nn.Module):
     def __init__(self, length=96, pretrained=True, backbone="regnety_002", visual_stride=1):

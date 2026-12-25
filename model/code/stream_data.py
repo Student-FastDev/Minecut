@@ -1,52 +1,59 @@
-import collections, json, pathlib
-import av, numpy as np, torch
-from torch.utils.data import IterableDataset
+"""Turn decoded lanes into batches of overlapping model windows."""
 
-class StreamWindows(IterableDataset):
-    def __init__(self, folder, length=96):
-        self.folder = pathlib.Path(folder)
+import numpy as np
+from av.video.reformatter import VideoReformatter
+
+class StreamWindows:
+    def __init__(self, media, audio, start, end, batch, length=96):
+        self.media = media
+        self.audio = audio
+        self.start = start
+        self.end = end
+        self.batch = batch
         self.length = length
 
     def __iter__(self):
-        with np.load(self.folder / "timing_audio.npz") as z:
-            meta = {k: z[k] for k in z.files}
-        row = json.loads((self.folder / "ready.json").read_text())
-        n = len(meta["pts"])
-        length = self.length
-        with av.open(str(self.folder / "views.mp4")) as container:
-            stream = container.streams.video[0]
-            stream.thread_count = 2
-            frames = iter(container.decode(stream))
-            buffer = collections.deque()
-            base = 0
-            next_index = 0
-            for start in range(-length // 4, n - length // 4, length // 2):
-                first = max(0, start)
-                last = min(n, start + length)
-                while base < first:
-                    buffer.popleft()
-                    base += 1
-                while next_index < last:
-                    frame = next(frames, None)
-                    if frame is None:
-                        raise RuntimeError("Proxy ended before source frame count")
-                    buffer.append(frame.to_ndarray(format="rgb24"))
-                    next_index += 1
-                visual = np.stack(buffer)
-                if start < 0 or start + length > n:
-                    visual = np.pad(
-                        visual,
-                        ((max(0, -start), max(0, start + length - n)), (0, 0), (0, 0), (0, 0)),
-                        mode="edge",
-                    )
-                assert len(visual) == length
-                index = np.clip(np.arange(start, start + length), 0, n - 1)
-                mid = np.rint((meta["pts"][index] - float(meta["audio_start"])) * 100).astype(int)
-                audio = meta["mel"][np.clip(mid, 0, len(meta["mel"]) - 1)].astype(np.float32)
-                yield dict(
-                    images=torch.from_numpy(visual),
-                    audio=torch.from_numpy(audio),
-                    audio_mask=torch.tensor(float(meta["has_audio"])),
-                    fps=torch.tensor(row["fps"], dtype=torch.float32),
-                    start=start,
-                )
+        half, edge = self.length // 2, self.length // 4
+        frames = self.media["views"](self.start, self.end)
+        convert = VideoReformatter()
+        padding = edge if self.start == self.media["offset"] else 0
+        position = padding
+        base = self.start - edge
+        final = self.end >= self.media["limit"]
+        images = None
+        while images is None or (position == len(images) and (final or base + edge < self.end)):
+            previous = images
+            images = np.empty(((self.batch + 1) * half, 160, 384, 3), np.uint8)
+            if previous is None:
+                pts = np.empty(len(images))
+            else:
+                images[:half] = previous[-half:]
+                pts = np.r_[pts[-half:], np.empty(len(images) - half)]
+                position = half
+            for pts[position], frame in frames:
+                images[position] = convert.reformat(frame, format="rgb24", threads=1).to_ndarray()
+                position += 1
+                if position == len(images):
+                    break
+            if position == padding:
+                return
+            if previous is None and padding:
+                images[:edge] = images[edge]
+                pts[:edge] = pts[edge]
+            images[position:] = images[position - 1]
+            pts[position:] = pts[position - 1]
+            valid = min(position - edge, self.batch * half)
+            if not final:
+                valid = min(valid, self.end - base - edge)
+            if valid <= 0:
+                return
+            mel, audio_start = self.audio.result()
+            index = np.rint((pts - audio_start) * 100).astype(int)
+            yield dict(
+                start=base + edge,
+                count=-(-valid // half),
+                images=images,
+                audio=mel[np.clip(index, 0, len(mel) - 1)].astype(np.float32),
+                pts=pts[edge : edge + valid],
+            )
+            base += self.batch * half

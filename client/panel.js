@@ -37,10 +37,15 @@
     function clearError() {
         $("error").classList.add("hidden");
     }
+    function asciiJson(value) {
+        return JSON.stringify(value).replace(/[\u007f-\uffff]/g, function(c) {
+            return "\\u" + ("0000" + c.charCodeAt(0).toString(16)).slice(-4);
+        });
+    }
     function host(method, arg) {
         return new Promise(function(resolve, reject) {
             if (!window.__adobe_cep__) return reject(Error("Open this panel inside Adobe Premiere Pro."));
-            var literal = arg === undefined ? "" : JSON.stringify(arg).replace(/\u2028/g, "\\u2028").replace(/\u2029/g, "\\u2029");
+            var literal = arg === undefined ? "" : asciiJson(arg);
             var call = "Minecut." + method + "(" + literal + ")";
             cs.evalScript(call, function(raw) {
                 try {
@@ -93,7 +98,7 @@
         result = null;
         $("result").classList.add("hidden");
         $("runLabel").textContent = cached ? "Rebuild cut" : "Analyze video";
-        $("cacheHint").textContent = cached ? "Change your cut without analyzing the video again." : "Runs locally. Your video stays here.";
+        $("cacheHint").textContent = cached ? "Change your cut without analyzing the video again." : "";
         var first = Number($("startEvent").value) || 1, step = Number($("every").value) || 1;
         $("sampleHint").textContent = step === 1 && first === 1 ? "Every matching interaction." : "Events " + first + ", " + (first + step) + ", " + (first + 2 * step) + "...";
     }
@@ -243,6 +248,7 @@
                 env: Object.assign({}, nodeRequire("process").env, {
                     PYTHONUTF8: "1",
                     OMP_NUM_THREADS: "4",
+                    OMP_WAIT_POLICY: "PASSIVE",
                     OPENBLAS_NUM_THREADS: "1"
                 })
             });
@@ -275,7 +281,7 @@
                 resolve(answer);
             });
             proc.stdin.on("error", function() {});
-            proc.stdin.end(JSON.stringify(Object.assign({
+            proc.stdin.end(asciiJson(Object.assign({
                 work: work
             }, request)) + "\n");
         });

@@ -18,7 +18,7 @@ def main():
     a = parser.parse_args()
     root = Path(a.root).resolve()
     sys.path.insert(0, str(root / "model" / "code"))
-    request = json.loads(sys.stdin.readline())
+    request = json.loads(sys.stdin.buffer.readline())
     cmd = request.get("command", "analyze")
     import engine
     from edit import select_events, write_xml, number
@@ -92,7 +92,7 @@ def main():
             "Another Minecut job is using this work folder. Finish or cancel it first."
         )
 
-    def setup_estimate(meta, cached=False, prepared=False):
+    def setup_estimate(meta, cached=False):
         compatible = (
             meta.get("codec") in ["av1", "vp9", "vp8"]
             and not (events.parent / "premiere-source.mp4").exists()
@@ -105,7 +105,6 @@ def main():
             int(request.get("batch", 8)),
             request.get("source_range"),
             cached,
-            prepared,
             request.get("options", {}).get("max_audio", False),
             compatible,
         )
@@ -191,28 +190,22 @@ def main():
         folder = work / "analysis" / key
         events = folder / "events.json"
         metadata = engine.probe(source)
-        estimator = setup_estimate(
-            metadata, cached=events.exists(), prepared=(folder / "ready.json").exists()
-        )
+        estimator = setup_estimate(metadata, cached=events.exists())
         emit = estimator
         if events.exists():
             data = json.loads(events.read_text(encoding="utf8"))
             emit("progress", stage="Using cached analysis", fraction=0.4)
         else:
-            prep_started = time.monotonic()
             emit("progress", stage="Preparing video", fraction=0)
-            engine.prepare(
+            media = engine.prepare(
                 source,
                 folder,
                 ffmpeg,
-                emit,
+                metadata,
                 request.get("source_range"),
                 hardware=request.get("device", "auto") != "cpu",
             )
-            prep_seconds = time.monotonic() - prep_started
-            emit("progress", stage="Loading model", fraction=0.4)
-            data = engine.infer(folder, model, request.get("device", "auto"), batch, emit)
-            data["preparation_seconds"] = prep_seconds
+            data = engine.infer(media, model, request.get("device", "auto"), batch, emit)
             data["edit_source"] = str(source)
             data["identity"] = key
             data["source_size"] = source.stat().st_size

@@ -6,8 +6,10 @@ collapses a contiguous event-token run; a learned blank separates real events.
 """
 
 import torch
+from timm.layers import ConvNormAct
 from torch import nn
 from torch.nn import functional as F
+from torch.nn.utils.fusion import fuse_conv_bn_eval
 from backbone import Spotter as Backbone
 
 class ResidualTemporal(nn.Module):
@@ -44,6 +46,13 @@ class Spotter(nn.Module):
         self.token = nn.Conv1d(256, 2, 1)
         self.category = nn.Linear(256, 16)
         nn.init.constant_(self.token.bias, -3)
+
+    def fuse(self):
+        for module in list(self.modules()):
+            if isinstance(module, ConvNormAct):
+                module.conv = fuse_conv_bn_eval(module.conv, module.bn)
+                module.bn = module.bn.act
+        return self
 
     def forward(self, images, audio, audio_mask, fps, auxiliary=False):
         dense, cats, aux, features = self.base(

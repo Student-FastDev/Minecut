@@ -22,6 +22,9 @@ def frame_peaks(source, data, stream_index, cache, emit):
     stat = source.stat()
     n = int(data["frames"])
     fps = float(data["fps"])
+    origin = float(data.get("source_start", 0))
+    begin = int(data.get("selection_start", 0))
+    end = int(data.get("selection_end", n))
     key = hashlib.sha256(
         json.dumps(
             [
@@ -32,7 +35,9 @@ def frame_peaks(source, data, stream_index, cache, emit):
                 n,
                 data["rate"],
                 data.get("source_start", 0),
-                "peaks-v1",
+                begin,
+                end,
+                "peaks-v2",
             ]
         ).encode()
     ).hexdigest()[:32]
@@ -58,49 +63,54 @@ def frame_peaks(source, data, stream_index, cache, emit):
         resampler = av.AudioResampler(
             format="fltp", layout=stream.codec_context.layout.name, rate=stream.rate
         )
+        if begin:
+            container.seek(max(0, int((origin + begin / fps - 1) * 1e6)))
+        pieces = []
+        times = []
+
+        def scan():
+            audio = np.concatenate(pieces, axis=1)
+            if not np.isfinite(audio).all():
+                raise ValueError("Audio contains invalid samples.")
+            sizes = [piece.shape[1] for piece in pieces]
+            offsets = np.repeat(np.cumsum([0] + sizes[:-1]), sizes)
+            seconds = np.repeat(times, sizes) + (np.arange(audio.shape[1]) - offsets) / stream.rate
+            indices = np.floor(seconds * fps + 1e-7).astype(np.int64)
+            starts = np.r_[0, np.flatnonzero(np.diff(indices)) + 1]
+            bins = indices[starts]
+            values = np.maximum.reduceat(np.abs(audio), starts, axis=1)
+            values = np.stack([values.max(axis=0), values[0], values[min(1, channels - 1)]], axis=1)
+            valid = (bins >= begin) & (bins < end)
+            np.maximum.at(peaks, bins[valid], values[valid])
+            pieces.clear()
+            times.clear()
+
         for decoded in container.decode(stream):
             for frame in resampler.resample(decoded):
                 if frame.pts is None:
                     raise ValueError("Audio timestamps are missing. Cannot align audio safely.")
-                audio = frame.to_ndarray()
-                if not np.isfinite(audio).all():
-                    raise ValueError("Audio contains invalid samples.")
-                amplitude = np.abs(audio)
-                values = np.stack(
-                    [amplitude.max(axis=0), amplitude[0], amplitude[min(1, channels - 1)]], axis=1
+                times.append(float(frame.pts * frame.time_base) - origin)
+                pieces.append(frame.to_ndarray())
+            if len(pieces) < 512:
+                continue
+            seconds = times[-1]
+            scan()
+            if seconds * fps >= end:
+                break
+            now = time.monotonic()
+            if now - last >= 0.5:
+                fraction = max(0, min(0.999, (seconds * fps - begin) / max(end - begin, 1)))
+                emit(
+                    "progress",
+                    stage="Finding audio peaks",
+                    fraction=0.98,
+                    eta_seconds=(
+                        (now - started) * (1 - fraction) / fraction if fraction > 0.01 else None
+                    ),
                 )
-                seconds = float(frame.pts * frame.time_base) - float(data.get("source_start", 0))
-                indices = np.floor(
-                    (seconds + np.arange(frame.samples) / frame.sample_rate) * fps + 1e-7
-                ).astype(np.int64)
-                valid = (indices >= 0) & (indices < n)
-                indices = indices[valid]
-                values = values[valid]
-                if len(indices):
-                    starts = np.r_[0, np.flatnonzero(np.diff(indices)) + 1]
-                    bins = indices[starts]
-                    peaks[bins] = np.maximum(
-                        peaks[bins], np.maximum.reduceat(values, starts, axis=0)
-                    )
-                now = time.monotonic()
-                if now - last >= 0.5:
-                    fraction = max(
-                        0,
-                        min(
-                            0.999,
-                            (seconds + frame.samples / frame.sample_rate)
-                            / max(data["duration"], 0.001),
-                        ),
-                    )
-                    emit(
-                        "progress",
-                        stage="Finding audio peaks.",
-                        fraction=0.98,
-                        eta_seconds=(
-                            (now - started) * (1 - fraction) / fraction if fraction > 0.01 else None
-                        ),
-                    )
-                    last = now
+                last = now
+        if pieces:
+            scan()
 
     tmp = target.with_suffix(".tmp")
     with tmp.open("wb") as f:

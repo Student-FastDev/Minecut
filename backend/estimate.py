@@ -4,7 +4,7 @@ import json, math, time
 from pathlib import Path
 
 class Estimate:
-    phases = ("video", "audio", "infer", "peaks", "convert", "finish")
+    phases = ("video", "infer", "peaks", "convert", "finish")
 
     def __init__(
         self,
@@ -15,7 +15,6 @@ class Estimate:
         batch,
         source_range=None,
         cached=False,
-        prepared=False,
         peaks=False,
         convert=False,
         clock=time.monotonic,
@@ -44,8 +43,7 @@ class Estimate:
             last = round(source_range["end_seconds"] * fps)
             frames = min(frames, (math.ceil(last / 48) + 2) * 48) - max(0, (first // 48 - 2) * 48)
         self.units = dict(
-            video=frames / fps,
-            audio=duration,
+            video=1,
             infer=frames,
             peaks=duration,
             convert=duration,
@@ -53,10 +51,9 @@ class Estimate:
         )
         cpu = device == "cpu"
         defaults = dict(
-            video=1 / (3 if cpu else 6),
-            audio=1 / 200,
-            infer=1 / (100 if cpu else 1400),
-            peaks=1 / 90,
+            video=8,
+            infer=1 / (100 if cpu else 1000),
+            peaks=1 / 300,
             convert=1,
             finish=1,
         )
@@ -70,16 +67,13 @@ class Estimate:
             + str(meta.get("height"))
         )
         self.keys["convert"] = self.keys["video"] + ":convert"
-        self.keys["infer"] += ":" + str(batch)
+        self.keys["infer"] = self.keys["video"].replace("video", "infer") + ":" + str(batch)
         self.remaining = {
             p: max(0.1, self.units[p] * self.history.get(self.keys[p], defaults[p]))
             for p in self.phases
         }
         if cached:
-            for p in ("video", "audio", "infer"):
-                self.remaining[p] = 0
-        elif prepared:
-            for p in ("video", "audio"):
+            for p in ("video", "infer"):
                 self.remaining[p] = 0
         if not peaks:
             self.remaining["peaks"] = 0
@@ -109,9 +103,7 @@ class Estimate:
             phase = None
             if stage.startswith("Preparing video"):
                 phase = "video"
-            elif stage == "Preparing audio":
-                phase = "audio"
-            elif stage == "Loading model" or stage.startswith("Analyzing on"):
+            elif stage.startswith("Analyzing on"):
                 phase = "infer"
             elif stage == "Finding audio peaks":
                 phase = "peaks"

@@ -84,7 +84,7 @@ The held-out test contained 13,911 grouped interactions across 8.16 usable hours
 - **Local Processing:** Footage and analysis remain on the computer. Work files are stored under `%LOCALAPPDATA%\Minecut`.
 - **Max Audio:** The usual Before / After values define the search window. The loudest sample in the selected audio track determines the peak frame, and separate peak handles define the final cut. Speech or music may be louder than game sounds.
 - **Timeline Limitations:** The original media is analyzed. Timeline effects are not rendered. Nested sequences, reversed clips, speed changes, and variable-rate or discontinuous footage are not supported.
-- **Performance:** GPU batching, hardware decode when available, cached predictions, and bounded prefetch help throughput. Larger batches can use more memory and are not always faster. Duration depends on codec, hardware, and footage.
+- **Performance:** The video is split into lanes that decode in parallel and stream straight to the model, so decoding and inference overlap. GPU batching, hardware decode when available, cached predictions, and bounded prefetch help throughput. Larger batches can use more memory and are not always faster. Duration depends on codec, hardware, and footage.
 - **Source Code:** This repository contains the extension and inference code, plus the checkpoint. The release includes the standalone runtime and FFmpeg. Third-party and Minecraft asset notices are in `licenses`.
 
 ---

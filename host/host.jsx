@@ -1,7 +1,7 @@
 var Minecut = function() {
     function encode(v) {
         if (v === null || v === undefined) return "null";
-        if (typeof v === "string") return '"' + v.replace(/[\\"\x00-\x1f\u2028\u2029]/g, function(c) {
+        if (typeof v === "string") return '"' + v.replace(/[\\"\x00-\x1f\u007f-\uffff]/g, function(c) {
             var n = c.charCodeAt(0).toString(16);
             return "\\u" + ("0000" + n).slice(-4);
         }) + '"';
@@ -53,7 +53,7 @@ var Minecut = function() {
                 return f ? {
                     ok: true,
                     mediaPath: f.fsName,
-                    name: f.name,
+                    name: decodeURI(f.name),
                     scope: "Entire source file"
                 } : {
                     ok: false,

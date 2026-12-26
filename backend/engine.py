@@ -224,6 +224,7 @@ def piped(exe, args, log):
         try:
             try:
                 yield p.stdout
+                p.stdout.close()
                 failed = p.wait()
             except av.FFmpegError:
                 failed = p.stdout.read(1) or p.wait()
@@ -271,6 +272,7 @@ def read_views(source, folder, ffmpeg, row, first, start, end, last, threads, ha
     origin = row["source_start"]
     trim = [f"start={origin + (first - 0.5) / fps:.6f}"] if first else []
     trim += [f"end={origin + (last - 0.5) / fps:.6f}"] if last else []
+    shift = f"setpts=PTS-{origin:.6f}/TB,settb=1/({row['rate']})," if origin else ""
     args = (
         ["-threads", str(threads), "-copyts"]
         + (["-ss", format(first / fps - 0.5, ".6f")] if first / fps > 0.5 else [])
@@ -280,7 +282,7 @@ def read_views(source, folder, ffmpeg, row, first, start, end, last, threads, ha
             "-filter_complex_threads",
             "2",
             "-filter_complex",
-            f"[0:v:0]{'trim=' + ':'.join(trim) if trim else 'null'},split=2[g][c];"
+            f"[0:v:0]{'trim=' + ':'.join(trim) if trim else 'null'},{shift}split=2[g][c];"
             "[g]scale=224:128:flags=bilinear,pad=224:160:0:0[g1];"
             "[c]crop=trunc(ih/4)*2:trunc(ih/4)*2,scale=160:160:flags=bilinear[c1];"
             "[g1][c1]hstack=inputs=2[v]",
@@ -316,7 +318,7 @@ def read_views(source, folder, ffmpeg, row, first, start, end, last, threads, ha
                 if stream.peek(1):
                     with av.open(SimpleNamespace(read=stream.read), format="nut") as container:
                         for frame in container.decode(video=0):
-                            pts = float(frame.pts * frame.time_base)
+                            pts = origin + float(frame.pts * frame.time_base)
                             index = round((pts - origin) * fps)
                             if index < resume or (end and index >= end):
                                 continue

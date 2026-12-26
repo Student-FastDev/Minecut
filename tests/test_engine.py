@@ -32,5 +32,17 @@ class EngineTests(unittest.TestCase):
             self.assertEqual(len(lane),96)
             for (a,x),(b,y) in zip(whole[96:192],lane):
                 self.assertAlmostEqual(a,b,places=6);np.testing.assert_array_equal(x,y)
+    def test_late_video_and_early_stop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder=Path(tmp)
+            for rate,name in (('30','a.mkv'),('60','b.mp4'),('60000/1001','c.mp4')):
+                source=folder/name
+                subprocess.run([FFMPEG,'-v','error','-y','-f','lavfi','-i','sine=d=60','-itsoffset','0.047','-f','lavfi','-i',f'testsrc2=s=320x180:r={rate}:d=5','-fps_mode','passthrough','-c:v','libx264','-c:a','aac',str(source)],check=True)
+                row=engine.probe(source);self.assertGreater(row['source_start'],0)
+                whole=self.views(row,source,folder,0,0,None,None);lane=self.views(row,source,folder,48,96,120,None)
+                self.assertEqual(len(whole),round(5*row['fps']));self.assertEqual(len(lane),24)
+                self.assertAlmostEqual(whole[0][0],row['source_start'],places=3)
+                self.assertAlmostEqual(whole[96][0],lane[0][0],places=6)
+            with self.assertRaises(RuntimeError),engine.piped(FFMPEG,['-i',str(source),'-vn','-f','f32le'],folder/'audio.log') as stream:stream.read(4)
 
 if __name__=='__main__': unittest.main()
